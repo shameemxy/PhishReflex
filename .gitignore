@@ -27,3 +27,5 @@ Thumbs.db
 .vscode/
 .idea/
 *.code-workspace
+# Keep placeholder env templates tracked
+!.env.example
