@@ -1,87 +1,288 @@
-import os
 import json
-import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List
+import logging
+import os
+import threading
+from functools import lru_cache
+from typing import Literal
+
 import google.generativeai as genai
+import requests
 from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 
 load_dotenv()
 
-app = FastAPI()
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+import demo  # noqa: E402  (auth reads JWT_SECRET on import, so .env must be loaded first)
+from auth import (  # noqa: E402
+    CurrentUser,
+    create_token,
+    get_current_user,
+    require_admin,
+    require_self_or_admin,
+    unauthorized,
+    verify_password,
 )
 
-genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
+logger = logging.getLogger("phishreflex")
 
-valid_model_name = None
-for m in genai.list_models():
-    if 'generateContent' in m.supported_generation_methods:
-        valid_model_name = m.name
-        break
+app = FastAPI()
 
-if not valid_model_name:
-    raise Exception("No valid Gemini models found.")
+allowed_origins = os.environ.get("ALLOWED_ORIGINS") or "http://localhost:5173,http://127.0.0.1:5173"
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[origin.strip() for origin in allowed_origins.split(",") if origin.strip()],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+)
 
-model = genai.GenerativeModel(valid_model_name)
+# Serialises read-then-write score updates (holds for a single server process).
+score_lock = threading.Lock()
 
-SUPABASE_URL = os.environ.get("SUPABASE_URL")
-SUPABASE_KEY = os.environ.get("SUPABASE_KEY")
 
-headers = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation"
-}
+# --- EXTERNAL SERVICES ---
+def supabase(method: str, table: str, *, params: dict | None = None, body: dict | None = None) -> list:
+    """Call PostgREST. Filter values go through params= so user input cannot add filters."""
+    key = os.environ.get("SUPABASE_KEY", "")
+    try:
+        res = requests.request(
+            method,
+            f"{os.environ.get('SUPABASE_URL', '')}/rest/v1/{table}",
+            params=params,
+            json=body,
+            headers={"apikey": key, "Authorization": f"Bearer {key}", "Prefer": "return=representation"},
+            timeout=10,
+        )
+        res.raise_for_status()
+        return res.json()
+    except (requests.RequestException, ValueError):
+        logger.exception("Supabase %s on %s failed", method, table)
+        raise HTTPException(status_code=502, detail="Data service unavailable")
 
-# --- AUTH & ROUTING MODELS ---
+
+@lru_cache(maxsize=1)
+def get_model():
+    """Set up Gemini on first use so the server can start without a key or network."""
+    genai.configure(api_key=os.environ.get("GEMINI_API_KEY"))
+    for m in genai.list_models():
+        if "generateContent" in m.supported_generation_methods:
+            return genai.GenerativeModel(m.name)
+    raise RuntimeError("No valid Gemini models found.")
+
+
+# --- REQUEST AND RESPONSE MODELS ---
 class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
     username: str
-    password: str
+    role: str
+
+
+class MeResponse(BaseModel):
+    username: str
+    role: str
+    score: int
+    demo: bool
+
 
 class EmailRequest(BaseModel):
-    recipients: List[str]
+    recipients: list[str] = Field(min_length=1, max_length=50)
+    subject: str = Field(min_length=1, max_length=200)
+    body: str = Field(min_length=1, max_length=5000)
+    should_mutate: bool
+
+
+class SendResponse(BaseModel):
+    status: str
+    deployed_count: int
+
+
+class EmailOut(BaseModel):
+    id: int
+    recipient: str
     subject: str
-    body: str
-    should_mutate: bool 
+    mutated_body: str
+    is_resolved: bool
+    # The answers: only filled in once the email is resolved.
+    original_body: str | None = None
+    trap_explanation: str | None = None
+
+
+class UserOut(BaseModel):
+    username: str
+    role: str
+    score: int
+
+
+class LogOut(BaseModel):
+    action: str
+    points_change: int
+    created_at: str | None = None
+
 
 class ScoreRequest(BaseModel):
-    username: str
+    email_id: int = Field(ge=1)
+    action: Literal["report", "click"]
+
+
+class ScoreResponse(BaseModel):
+    new_score: int
     points: int
-    action_details: str
-    email_id: int = None
+    email: EmailOut
 
-# --- AUTH ENDPOINT ---
-@app.post("/login")
+
+def to_email_out(row: dict) -> EmailOut:
+    resolved = bool(row.get("is_resolved"))
+    return EmailOut(
+        id=row["id"],
+        recipient=row["recipient"],
+        subject=row["subject"],
+        mutated_body=row["mutated_body"],
+        is_resolved=resolved,
+        original_body=row["original_body"] if resolved else None,
+        trap_explanation=row.get("trap_explanation") if resolved else None,
+    )
+
+
+def fetch_user(username: str) -> dict | None:
+    rows = supabase("GET", "users", params={"username": f"eq.{username}", "select": "*"})
+    return rows[0] if rows else None
+
+
+# --- PUBLIC ENDPOINTS ---
+@app.post("/login", response_model=TokenResponse)
 def login(req: LoginRequest):
-    res = requests.get(f"{SUPABASE_URL}/rest/v1/users?username=eq.{req.username.lower()}&password=eq.{req.password}", headers=headers)
-    if not res.json():
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    user = res.json()[0]
-    return {"status": "success", "username": user["username"], "role": user["role"]}
+    user = fetch_user(req.username.lower())
+    if not verify_password(req.password, user.get("password") if user else None):
+        raise unauthorized("Invalid credentials")
+    token = create_token(user["username"], user["role"])
+    return TokenResponse(access_token=token, username=user["username"], role=user["role"])
 
-# --- EMAIL ENGINE ---
-@app.post("/send-email")
-async def send_email(request: EmailRequest):
+
+@app.post("/demo/session", response_model=TokenResponse)
+def demo_session():
+    username = demo.create_session()
+    token = create_token(username, "employee", demo=True)
+    return TokenResponse(access_token=token, username=username, role="employee")
+
+
+# --- SIGNED-IN ENDPOINTS ---
+@app.get("/me", response_model=MeResponse)
+def me(user: CurrentUser = Depends(get_current_user)):
+    if user.demo:
+        score = demo.get_session(user.username)["score"]
+    else:
+        row = fetch_user(user.username)
+        if row is None:
+            raise unauthorized("Account no longer exists")
+        score = row.get("score") or 0
+    return MeResponse(username=user.username, role=user.role, score=score, demo=user.demo)
+
+
+@app.get("/emails/{username}", response_model=list[EmailOut])
+def get_emails(username: str, user: CurrentUser = Depends(get_current_user)):
+    username = require_self_or_admin(username, user)
+    if user.demo:
+        rows = demo.get_session(user.username)["emails"]
+    else:
+        rows = supabase("GET", "emails", params={"recipient": f"eq.{username}", "order": "id.desc"})
+    return [to_email_out(row) for row in rows]
+
+
+@app.get("/analytics/users/{username}/history", response_model=list[LogOut])
+def get_user_history(username: str, user: CurrentUser = Depends(get_current_user)):
+    username = require_self_or_admin(username, user)
+    if user.demo:
+        return demo.get_session(user.username)["history"]
+    return supabase("GET", "activity_logs", params={"username": f"eq.{username}", "order": "created_at.asc"})
+
+
+def score_action(email: dict, action: str) -> tuple[int, str]:
+    """The server alone decides what an action is worth."""
+    is_trap = email["original_body"] != email["mutated_body"]
+    if action == "report":
+        if is_trap:
+            return 20, f"Successfully reported: {email['subject']}"
+        return -5, f"False alarm on safe email: {email['subject']}"
+    if is_trap:
+        return -10, f"Fell for trap: {email['subject']}"
+    return 0, ""  # opening a link in a safe email changes nothing
+
+
+@app.post("/update-score", response_model=ScoreResponse)
+def update_score(req: ScoreRequest, user: CurrentUser = Depends(get_current_user)):
+    if user.demo:
+        email = demo.find_email(user.username, req.email_id)
+    else:
+        rows = supabase("GET", "emails", params={"id": f"eq.{req.email_id}"})
+        email = rows[0] if rows else None
+
+    # Same answer for "no such email" and "not yours".
+    if email is None or email["recipient"] != user.username:
+        raise HTTPException(status_code=404, detail="Email not found")
+    if email.get("is_resolved"):
+        raise HTTPException(status_code=409, detail="Email already resolved")
+
+    points, description = score_action(email, req.action)
+    if points == 0:
+        current = demo.get_session(user.username) if user.demo else fetch_user(user.username)
+        return ScoreResponse(new_score=(current or {}).get("score") or 0, points=0, email=to_email_out(email))
+
+    if user.demo:
+        new_score = demo.apply_score(user.username, req.email_id, points, description)
+        if new_score is None:
+            raise HTTPException(status_code=409, detail="Email already resolved")
+        resolved = demo.find_email(user.username, req.email_id)
+    else:
+        with score_lock:
+            account = fetch_user(user.username)
+            if account is None:
+                raise unauthorized("Account no longer exists")
+            # Claim first with a conditional update: only one request can flip the flag.
+            claimed = supabase(
+                "PATCH",
+                "emails",
+                params={
+                    "id": f"eq.{req.email_id}",
+                    "recipient": f"eq.{user.username}",
+                    "is_resolved": "not.is.true",
+                },
+                body={"is_resolved": True},
+            )
+            if not claimed:
+                raise HTTPException(status_code=409, detail="Email already resolved")
+            resolved = claimed[0]
+            new_score = (account.get("score") or 0) + points
+            supabase("PATCH", "users", params={"username": f"eq.{user.username}"}, body={"score": new_score})
+            supabase(
+                "POST",
+                "activity_logs",
+                body={"username": user.username, "action": description, "points_change": points},
+            )
+
+    return ScoreResponse(new_score=new_score, points=points, email=to_email_out(resolved))
+
+
+# --- ADMIN ENDPOINTS ---
+@app.post("/send-email", response_model=SendResponse)
+def send_email(request: EmailRequest, admin: CurrentUser = Depends(require_admin)):
     try:
-        results = []
+        deployed = 0
         for recipient in request.recipients:
             recipient = recipient.strip().lower()
-            if not recipient: continue
-            
+            if not recipient:
+                continue
+
             # Fetch user score for adaptive difficulty
-            user_res = requests.get(f"{SUPABASE_URL}/rest/v1/users?username=eq.{recipient}", headers=headers)
-            user_score = user_res.json()[0]['score'] if user_res.json() else 0
-            
+            account = fetch_user(recipient)
+            user_score = (account or {}).get("score") or 0
+
             mutated_body = request.body
             trap_explanation = "Safe Email: No mutation applied."
 
@@ -97,61 +298,33 @@ async def send_email(request: EmailRequest):
                 Original Body: {request.body}
                 Respond ONLY with a valid JSON object: {{"mutated_body": "...", "trap_explanation": "..."}}
                 """
-                response = model.generate_content(prompt)
-                ai_data = json.loads(response.text.strip('```json').strip('```').strip())
+                response = get_model().generate_content(prompt)
+                ai_data = json.loads(response.text.strip("```json").strip("```").strip())
                 mutated_body = ai_data["mutated_body"]
                 trap_explanation = ai_data["trap_explanation"]
-            
-            payload = {
-                "recipient": recipient,
-                "subject": request.subject,
-                "original_body": request.body,
-                "mutated_body": mutated_body,
-                "trap_explanation": trap_explanation
-            }
-            res = requests.post(f"{SUPABASE_URL}/rest/v1/emails", json=payload, headers=headers)
-            res.raise_for_status()
-            results.append(res.json()[0])
 
-        return {"status": "success", "deployed_count": len(results)}
+            supabase(
+                "POST",
+                "emails",
+                body={
+                    "recipient": recipient,
+                    "subject": request.subject,
+                    "original_body": request.body,
+                    "mutated_body": mutated_body,
+                    "trap_explanation": trap_explanation,
+                },
+            )
+            deployed += 1
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        return SendResponse(status="success", deployed_count=deployed)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Campaign deployment failed")
+        raise HTTPException(status_code=500, detail="Deployment failed")
 
-# --- TELEMETRY & DATA ENDPOINTS ---
-@app.get("/emails/{username}")
-def get_emails(username: str):
-    res = requests.get(f"{SUPABASE_URL}/rest/v1/emails?recipient=eq.{username.lower()}&order=id.desc", headers=headers)
-    return res.json()
 
-@app.get("/analytics/users")
-def get_all_users():
-    res = requests.get(f"{SUPABASE_URL}/rest/v1/users?role=eq.employee&order=score.desc", headers=headers)
-    return res.json()
-
-@app.get("/analytics/users/{username}/history")
-def get_user_history(username: str):
-    res = requests.get(f"{SUPABASE_URL}/rest/v1/activity_logs?username=eq.{username.lower()}&order=created_at.asc", headers=headers)
-    return res.json()
-
-@app.post("/update-score")
-def update_score(req: ScoreRequest):
-    try:
-        user_res = requests.get(f"{SUPABASE_URL}/rest/v1/users?username=eq.{req.username.lower()}", headers=headers)
-        current_score = user_res.json()[0]['score'] if user_res.json() else 0
-        new_score = current_score + req.points
-        
-        # 1. Update score in users table
-        requests.patch(f"{SUPABASE_URL}/rest/v1/users?username=eq.{req.username.lower()}", json={"score": new_score}, headers=headers)
-        
-        # 2. Log activity for the fluctuation graphs
-        log_data = {"username": req.username.lower(), "action": req.action_details, "points_change": req.points}
-        requests.post(f"{SUPABASE_URL}/rest/v1/activity_logs", json=log_data, headers=headers)
-        
-        # 3. Lock the email so it cannot be farmed for points
-        if req.email_id:
-            requests.patch(f"{SUPABASE_URL}/rest/v1/emails?id=eq.{req.email_id}", json={"is_resolved": True}, headers=headers)
-            
-        return {"new_score": new_score}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+@app.get("/analytics/users", response_model=list[UserOut])
+def get_all_users(admin: CurrentUser = Depends(require_admin)):
+    rows = supabase("GET", "users", params={"role": "eq.employee", "order": "score.desc", "select": "username,role,score"})
+    return [UserOut(username=r["username"], role=r["role"], score=r.get("score") or 0) for r in rows]
