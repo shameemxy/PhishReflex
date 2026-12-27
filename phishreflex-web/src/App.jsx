@@ -125,7 +125,10 @@ function AdminDashboard() {
       await api.post('/send-email', { ...formData, recipients: recipientList });
       toast.success("Simulation deployed globally.");
       setFormData({ recipients: '', subject: '', body: '', should_mutate: true });
-    } catch (err) { toast.error("Deployment failed."); }
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      toast.error(typeof detail === 'string' ? detail : "Deployment failed.");
+    }
   };
 
   const fetchUserHistory = async (username) => {
