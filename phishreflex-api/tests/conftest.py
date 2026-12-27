@@ -2,13 +2,12 @@ import os
 import sys
 from pathlib import Path
 
-# Dummy settings, set before the app is imported. The real .env is never read.
+# Dummy settings, set before the app is imported. Local env files are never read.
 os.environ.update(
     {
         "PYTHON_DOTENV_DISABLED": "1",
         "JWT_SECRET": "test-only-secret-not-used-anywhere-else-0123456789",
-        "SUPABASE_URL": "http://supabase.invalid",
-        "SUPABASE_KEY": "test-key",
+        "DATABASE_URL": "",  # unit tests never reach a real database
         "GEMINI_API_KEY": "test-key",
     }
 )
@@ -17,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+import db as database  # noqa: E402
 import demo  # noqa: E402
 import main  # noqa: E402
 from auth import password_hash  # noqa: E402
@@ -24,8 +24,8 @@ from auth import password_hash  # noqa: E402
 PASSWORD = "correct-horse-battery"
 
 
-class FakeSupabase:
-    """Stands in for main.supabase, understanding the few filters the app uses."""
+class FakeDb:
+    """Stands in for the query functions in db.py."""
 
     def __init__(self):
         hashed = password_hash.hash(PASSWORD)
@@ -55,35 +55,68 @@ class FakeSupabase:
             "is_resolved": False,
         }
 
-    def __call__(self, method, table, *, params=None, body=None):
-        if method == "POST":
-            row = dict(body)
-            if table == "emails":
-                row = {"id": len(self.tables[table]) + 1, "is_resolved": False, **row}
-            self.tables[table].append(row)
-            return [row]
-        rows = self.tables[table]
-        for column, condition in (params or {}).items():
-            if condition == "not.is.true":
-                rows = [r for r in rows if r[column] is not True]
-            elif str(condition).startswith("eq."):
-                rows = [r for r in rows if str(r[column]) == condition[3:]]
-        if method == "PATCH":
-            for row in rows:
-                row.update(body)
-        return [dict(r) for r in rows]
+    def _user(self, username):
+        return next((u for u in self.tables["users"] if u["username"] == username), None)
+
+    def fetch_user(self, username):
+        user = self._user(username)
+        return dict(user) if user else None
+
+    def existing_usernames(self, usernames):
+        return {name for name in usernames if self._user(name)}
+
+    def list_employees(self):
+        rows = [u for u in self.tables["users"] if u["role"] == "employee"]
+        return [
+            {k: u[k] for k in ("username", "role", "score")} for u in sorted(rows, key=lambda u: -u["score"])
+        ]
+
+    def get_email(self, email_id):
+        return next((dict(e) for e in self.tables["emails"] if e["id"] == email_id), None)
+
+    def list_emails(self, recipient):
+        return [dict(e) for e in reversed(self.tables["emails"]) if e["recipient"] == recipient]
+
+    def add_emails(self, emails):
+        for email in emails:
+            number = len(self.tables["emails"]) + 1
+            self.tables["emails"].append({"id": number, "is_resolved": False, **email})
+
+    def list_history(self, username):
+        return [dict(r) for r in self.tables["activity_logs"] if r["username"] == username]
+
+    def claim_and_score(self, email_id, username, points, action):
+        email = next(e for e in self.tables["emails"] if e["id"] == email_id and e["recipient"] == username)
+        if email["is_resolved"]:
+            return None
+        email["is_resolved"] = True
+        user = self._user(username)
+        user["score"] += points
+        self.tables["activity_logs"].append({"username": username, "action": action, "points_change": points})
+        return dict(email), user["score"]
 
 
 @pytest.fixture
 def db(monkeypatch):
-    fake = FakeSupabase()
-    monkeypatch.setattr(main, "supabase", fake)
+    fake = FakeDb()
+    for name in (
+        "fetch_user",
+        "existing_usernames",
+        "list_employees",
+        "get_email",
+        "list_emails",
+        "add_emails",
+        "list_history",
+        "claim_and_score",
+    ):
+        monkeypatch.setattr(database, name, getattr(fake, name))
     return fake
 
 
 @pytest.fixture
 def client():
     demo._sessions.clear()
+    main.get_client.cache_clear()
     return TestClient(main.app)
 
 

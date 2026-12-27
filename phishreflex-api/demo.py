@@ -1,4 +1,4 @@
-"""In-memory sandbox for guest users. Nothing here touches Supabase or Gemini."""
+"""In-memory sandbox for guest users. Nothing here touches the database or Gemini."""
 import secrets
 import threading
 import time
