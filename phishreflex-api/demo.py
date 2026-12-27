@@ -2,7 +2,7 @@
 import secrets
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from auth import DEMO_TOKEN_MINUTES, unauthorized
 
@@ -11,38 +11,48 @@ _sessions: dict[str, dict] = {}
 _lock = threading.Lock()
 
 # (subject, original body, mutated body, explanation). Equal bodies mean the email is safe.
+# A first line that starts with "From:" is shown as the sender.
 _SAMPLES = [
     (
         "Team lunch on Friday",
-        "Hi all, we are having a team lunch this Friday at 1 PM in the cafeteria. No need to RSVP.",
+        "From: Meera Joshi <meera.joshi@company.example>\n\n"
+        "Hi all,\n\nWe are having a team lunch this Friday at 1 PM in the cafeteria. No need to RSVP.\n\nMeera",
         None,
         "Safe Email: No mutation applied.",
     ),
     (
         "Password expires today",
-        "Your password will expire in 14 days. You can change it from the usual account settings page.",
-        "URGENT: Your password expires in 2 HOURS. Verify your current password at "
-        "http://it-helpdesk-verify.example or you will be locked out.",
+        "From: IT Support <it@company.example>\n\n"
+        "Hello,\n\nYour password will expire in 14 days. You can change it from the usual account settings page.\n\n"
+        "IT Support",
+        "From: IT Support <support@it-helpdesk-verify.example>\n\n"
+        "Hello,\n\nURGENT: Your password expires in 2 HOURS. Verify your current password at "
+        "http://it-helpdesk-verify.example or you will be locked out.\n\nIT Support",
         "False urgency, a threat of lockout, and a link to a domain that is not the company's.",
     ),
     (
         "Updated holiday calendar",
-        "The holiday calendar for next year is now on the HR page of the intranet.",
+        "From: HR Team <hr@company.example>\n\n"
+        "Hello,\n\nThe holiday calendar for next year is now on the HR page of the intranet.\n\nHR Team",
         None,
         "Safe Email: No mutation applied.",
     ),
     (
         "Invoice approval needed",
-        "Please review the vendor invoice in the finance portal when you have time this week.",
-        "This is the CEO. I am in a meeting and cannot talk. Approve the attached invoice in the next "
+        "From: Farhan Siddiqui <farhan.siddiqui@company.example>\n\n"
+        "Hi,\n\nPlease review the vendor invoice in the finance portal when you have time this week.\n\nFarhan",
+        "From: Chief Executive <ceo.office@company-mail.example>\n\n"
+        "Hi,\n\nThis is the CEO. I am in a meeting and cannot talk. Approve the attached invoice in the next "
         "20 minutes and keep this between us.",
         "Impersonating an executive, demanding secrecy and speed, and blocking verification.",
     ),
     (
         "Your parcel could not be delivered",
-        "Your parcel is at the front desk. Collect it with your ID card before 6 PM.",
-        "Your parcel is on hold. Pay a small redelivery fee with your card at "
-        "http://parcel-release.example within 24 hours.",
+        "From: Front Desk <reception@company.example>\n\n"
+        "Hello,\n\nYour parcel is at the front desk. Collect it with your ID card before 6 PM.\n\nFront Desk",
+        "From: Parcel Service <help@parcel-release.example>\n\n"
+        "Hello,\n\nYour parcel is on hold. Pay a small redelivery fee with your card at "
+        "http://parcel-release.example within 24 hours.\n\nParcel Service",
         "Unexpected payment request for card details through an unfamiliar link.",
     ),
 ]
@@ -58,6 +68,7 @@ def _build_emails(username: str) -> list[dict]:
             "mutated_body": mutated or original,
             "trap_explanation": explanation,
             "is_resolved": False,
+            "created_at": datetime.now(timezone.utc) - timedelta(hours=5 * number - 4),
         }
         for number, (subject, original, mutated, explanation) in enumerate(_SAMPLES, start=1)
     ]

@@ -110,6 +110,36 @@ def list_history(username: str) -> list[dict]:
     return [{**row, "created_at": row["created_at"].isoformat()} for row in rows]
 
 
+def read_overview() -> tuple[list[dict], list[dict], list[dict]]:
+    """Employees, plus the last year of emails and answers, for the admin dashboards."""
+    # A pipeline sends the queries together, so a far-away database costs one round trip, not three.
+    with connection() as conn, conn.pipeline():
+        users = conn.execute("SELECT username, score FROM users WHERE role = 'employee' ORDER BY score DESC, username")
+        emails = conn.execute("SELECT * FROM emails WHERE created_at > now() - interval '1 year' ORDER BY id")
+        logs = conn.execute(
+            "SELECT username, action, created_at FROM activity_logs "
+            "WHERE created_at > now() - interval '1 year' ORDER BY created_at, id"
+        )
+        return users.fetchall(), emails.fetchall(), logs.fetchall()
+
+
+def read_record(username: str) -> tuple[dict | None, list[dict]]:
+    """A person's score and place among the employees, with every answer they gave."""
+    with connection() as conn, conn.pipeline():
+        standing = conn.execute(
+            "SELECT u.score, u.role, "
+            "(SELECT count(*) + 1 FROM users o WHERE o.role = 'employee' AND o.score > u.score) AS rank, "
+            "(SELECT count(*) FROM users o WHERE o.role = 'employee') AS people "
+            "FROM users u WHERE u.username = %s",
+            (username,),
+        )
+        logs = conn.execute(
+            "SELECT action, points_change, created_at FROM activity_logs WHERE username = %s ORDER BY created_at, id",
+            (username,),
+        )
+        return standing.fetchone(), logs.fetchall()
+
+
 def claim_and_score(email_id: int, username: str, points: int, action: str) -> tuple[dict, int] | None:
     """Claim the email, add the points and log it in one transaction. None means already resolved."""
     with connection() as conn:

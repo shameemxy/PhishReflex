@@ -13,6 +13,9 @@ uvicorn main:app --reload
 `JWT_SECRET` is required (see `.env.example`). Without `DATABASE_URL` or `GEMINI_API_KEY`
 the server still starts and Try Live Demo works.
 
+`python scripts/seed_showcase.py` fills a demo company: ten employees, four phishing campaigns and
+everyday mail. It is safe to run again and deletes nothing. Names and departments come from `people.json`.
+
 ## Tests
 
 `pytest` runs the unit tests, which need no database. The integration tests write and then

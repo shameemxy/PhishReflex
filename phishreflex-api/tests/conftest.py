@@ -1,5 +1,6 @@
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Dummy settings, set before the app is imported. Local env files are never read.
@@ -53,6 +54,7 @@ class FakeDb:
             "mutated_body": mutated,
             "trap_explanation": "why",
             "is_resolved": False,
+            "created_at": datetime(2026, 1, number, tzinfo=timezone.utc),
         }
 
     def _user(self, username):
@@ -80,10 +82,24 @@ class FakeDb:
     def add_emails(self, emails):
         for email in emails:
             number = len(self.tables["emails"]) + 1
-            self.tables["emails"].append({"id": number, "is_resolved": False, **email})
+            self.tables["emails"].append(
+                {"id": number, "is_resolved": False, "created_at": datetime(2026, 2, 1, tzinfo=timezone.utc), **email}
+            )
 
     def list_history(self, username):
         return [dict(r) for r in self.tables["activity_logs"] if r["username"] == username]
+
+    def read_overview(self):
+        logs = [{**r, "created_at": datetime.fromisoformat(r["created_at"])} for r in self.tables["activity_logs"]]
+        return self.list_employees(), [dict(e) for e in self.tables["emails"]], logs
+
+    def read_record(self, username):
+        user, employees = self._user(username), self.list_employees()
+        higher = sum(e["score"] > user["score"] for e in employees) if user else 0
+        standing = user and {
+            "score": user["score"], "role": user["role"], "rank": higher + 1, "people": len(employees),
+        }  # fmt: skip
+        return standing, self.list_history(username)
 
     def claim_and_score(self, email_id, username, points, action):
         email = next(e for e in self.tables["emails"] if e["id"] == email_id and e["recipient"] == username)
@@ -92,7 +108,9 @@ class FakeDb:
         email["is_resolved"] = True
         user = self._user(username)
         user["score"] += points
-        self.tables["activity_logs"].append({"username": username, "action": action, "points_change": points})
+        self.tables["activity_logs"].append(
+            {"username": username, "action": action, "points_change": points, "created_at": "2026-01-03T09:00:00+00:00"}
+        )
         return dict(email), user["score"]
 
 
@@ -107,6 +125,8 @@ def db(monkeypatch):
         "list_emails",
         "add_emails",
         "list_history",
+        "read_overview",
+        "read_record",
         "claim_and_score",
     ):
         monkeypatch.setattr(database, name, getattr(fake, name))

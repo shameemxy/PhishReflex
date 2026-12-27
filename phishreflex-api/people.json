@@ -1,0 +1,13 @@
+{
+  "admin@phishreflex.local": { "name": "Divya Prabhu", "department": "Security", "title": "Security lead" },
+  "employee1@phishreflex.local": { "name": "Priya Nair", "department": "Engineering", "title": "Backend engineer" },
+  "arjun.mehta@phishreflex.local": { "name": "Arjun Mehta", "department": "Engineering", "title": "Platform engineer" },
+  "employee2@phishreflex.local": { "name": "Farhan Siddiqui", "department": "Finance", "title": "Accounts payable" },
+  "leena.thomas@phishreflex.local": { "name": "Leena Thomas", "department": "Finance", "title": "Finance analyst" },
+  "meera.joshi@phishreflex.local": { "name": "Meera Joshi", "department": "HR", "title": "People partner" },
+  "rahul.shetty@phishreflex.local": { "name": "Rahul Shetty", "department": "HR", "title": "Recruiter" },
+  "nisha.kapoor@phishreflex.local": { "name": "Nisha Kapoor", "department": "Sales", "title": "Account executive" },
+  "omar.haddad@phishreflex.local": { "name": "Omar Haddad", "department": "Sales", "title": "Regional manager" },
+  "vikram.rao@phishreflex.local": { "name": "Vikram Rao", "department": "Operations", "title": "Facilities manager" },
+  "ananya.das@phishreflex.local": { "name": "Ananya Das", "department": "Operations", "title": "Logistics planner" }
+}

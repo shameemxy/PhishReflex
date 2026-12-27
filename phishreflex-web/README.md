@@ -1,16 +1,39 @@
-# React + Vite
+# PhishReflex web
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The screens for PhishReflex, a phishing practice tool for teams. Employees get realistic emails, report or click them, and then see every red flag. Admins send tests and see which teams need help.
 
-Currently, two official plugins are available:
+Built with React 19, Vite, Tailwind CSS and React Router. The API lives in [`../phishreflex-api`](../phishreflex-api).
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+## Run it
 
-## React Compiler
+```bash
+npm install
+npm run dev
+```
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+Set `VITE_API_URL` to the address of the API (see `.env.example`). Without it, the app looks for `http://127.0.0.1:8000`.
 
-## Expanding the ESLint configuration
+| Command | What it does |
+|---|---|
+| `npm run dev` | Starts the app and reloads on every change |
+| `npm run build` | Makes the production files in `dist` |
+| `npm run preview` | Serves the production files |
+| `npm run lint` | Checks the code |
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+"Try the live demo" on the first page needs no account and no database.
+
+## Where things are
+
+| Path | What it holds |
+|---|---|
+| `src/pages/Login.jsx` | Employee sign-in at `/`, admin sign-in at `/admin` |
+| `src/pages/Employee.jsx` | Inbox, answering an email, own score |
+| `src/pages/Admin.jsx` | Security posture, campaigns, leaderboard |
+| `src/components/MailText.jsx` | The email itself, and the red-flag view after an answer |
+| `src/components/Compose.jsx` | Writing and sending a campaign |
+| `src/lib/mail.js` | Reads the sender and finds the red flags |
+| `src/lib/stats.js` | Every admin figure, counted from one list of results |
+
+The server decides what an answer is worth and keeps the answers hidden until an email has been reported or clicked. The browser never learns which open emails are traps.
+
+The typeface is [Kumbh Sans](https://github.com/xconsau/KumbhSans), under the SIL Open Font License (`src/assets/fonts/OFL.txt`).

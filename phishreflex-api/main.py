@@ -2,6 +2,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from datetime import datetime
 from functools import lru_cache
 from typing import Annotated, Literal
 
@@ -17,6 +18,7 @@ load_env()
 
 import db  # noqa: E402  (auth reads JWT_SECRET on import, so .env must be loaded first)
 import demo  # noqa: E402
+import insights  # noqa: E402
 from auth import (  # noqa: E402
     CurrentUser,
     create_token,
@@ -117,6 +119,7 @@ class EmailOut(BaseModel):
     subject: str
     mutated_body: str
     is_resolved: bool
+    created_at: datetime | None = None
     # The answers: only filled in once the email is resolved.
     original_body: str | None = None
     trap_explanation: str | None = None
@@ -153,6 +156,7 @@ def to_email_out(row: dict) -> EmailOut:
         subject=row["subject"],
         mutated_body=row["mutated_body"],
         is_resolved=resolved,
+        created_at=row.get("created_at"),
         original_body=row["original_body"] if resolved else None,
         trap_explanation=row.get("trap_explanation") if resolved else None,
     )
@@ -204,6 +208,25 @@ def get_user_history(username: str, user: CurrentUser = Depends(get_current_user
     if user.demo:
         return demo.get_session(user.username)["history"]
     return db.list_history(username)
+
+
+@app.get("/scorecard/{username}")
+def get_scorecard(username: str, user: CurrentUser = Depends(get_current_user)):
+    username = require_self_or_admin(username, user)
+    if user.demo:
+        session = demo.get_session(user.username)
+        return {**insights.scorecard(username, session["score"], session["history"]), "name": "Guest"}
+    standing, history = db.read_record(username)
+    if standing is None:
+        raise HTTPException(status_code=404, detail="No such person")
+    ranked = standing["role"] == "employee"
+    return insights.scorecard(
+        username,
+        standing["score"],
+        history,
+        rank=standing["rank"] if ranked else None,
+        people=standing["people"] if ranked else None,
+    )
 
 
 def score_action(email: dict, action: str) -> tuple[int, str]:
@@ -292,3 +315,8 @@ def send_email(request: EmailRequest, admin: CurrentUser = Depends(require_admin
 @app.get("/analytics/users", response_model=list[UserOut])
 def get_all_users(admin: CurrentUser = Depends(require_admin)):
     return [UserOut(**row) for row in db.list_employees()]
+
+
+@app.get("/analytics/overview")
+def get_overview(admin: CurrentUser = Depends(require_admin)):
+    return insights.overview(*db.read_overview())
