@@ -30,3 +30,7 @@ Thumbs.db
 # Keep placeholder env templates tracked
 !.env.example
 .neon
+
+# Local run guide and demo logins
+HowToRun.md
+seed-credentials.local.json
