@@ -1,6 +1,6 @@
 import { useState, useEffect, Fragment, useMemo } from 'react';
 import { BrowserRouter as Router, Routes, Route, Link, useNavigate, Navigate, useLocation } from 'react-router-dom';
-import axios from 'axios';
+import { api, loadSession, saveSession, clearSession } from './api';
 import { AlertTriangle, Mail, Send, ShieldAlert, ShieldCheck, RefreshCw, Eye, EyeOff, Users, LogOut, Activity, BarChart3, ChevronRight, Lock } from 'lucide-react';
 import { Toaster, toast } from 'react-hot-toast';
 import { Dialog, Transition, Switch } from '@headlessui/react';
@@ -18,7 +18,7 @@ function AuthGate({ isAdminRoute, onLogin }) {
     e.preventDefault();
     setLoading(true);
     try {
-      const res = await axios.post('http://127.0.0.1:8000/login', { username: email, password });
+      const res = await api.post('/login', { username: email, password });
       const { role, username } = res.data;
 
       if (isAdminRoute && role !== 'admin') {
@@ -33,16 +33,29 @@ function AuthGate({ isAdminRoute, onLogin }) {
         return;
       }
 
-      localStorage.setItem('currentUser', username);
-      localStorage.setItem('userRole', role);
+      saveSession(res.data);
       onLogin({ username, role });
       
       toast.success("Authentication successful.");
       navigate(role === 'admin' ? '/admin/dashboard' : '/inbox');
     } catch (err) {
-      toast.error("Invalid credentials.");
+      toast.error(err.response?.status === 401 ? "Invalid credentials." : "Server unavailable. Try again.");
     }
     setLoading(false);
+  };
+
+  const handleDemo = async () => {
+    setLoading(true);
+    try {
+      const res = await api.post('/demo/session');
+      saveSession(res.data);
+      onLogin({ username: res.data.username, role: res.data.role });
+      toast.success("Demo started. Spot the phishing emails.");
+      navigate('/inbox');
+    } catch {
+      toast.error("Server unavailable. Try again.");
+      setLoading(false);
+    }
   };
 
   return (
@@ -79,6 +92,11 @@ function AuthGate({ isAdminRoute, onLogin }) {
           <button type="submit" disabled={loading} className={`w-full text-white font-semibold py-4 rounded-xl transition-all shadow-lg mt-2 ${isAdminRoute ? 'bg-rose-600 hover:bg-rose-500 shadow-rose-900/50' : 'bg-blue-600 hover:bg-blue-500 shadow-blue-900/50'}`}>
             {loading ? 'Authenticating...' : 'Establish Secure Connection'}
           </button>
+          {!isAdminRoute && (
+            <button type="button" onClick={handleDemo} disabled={loading} className="w-full text-blue-300 font-semibold py-4 rounded-xl transition-all border border-blue-500/30 bg-blue-500/10 hover:bg-blue-500/20">
+              Try Live Demo
+            </button>
+          )}
         </form>
       </div>
     </div>
@@ -94,7 +112,7 @@ function AdminDashboard() {
   const [userHistory, setUserHistory] = useState([]);
 
   const fetchUsers = async () => {
-    const res = await axios.get('http://127.0.0.1:8000/analytics/users');
+    const res = await api.get('/analytics/users');
     setUsers(res.data);
   };
 
@@ -104,14 +122,17 @@ function AdminDashboard() {
     e.preventDefault();
     try {
       const recipientList = formData.recipients.split(',').map(email => email.trim());
-      await axios.post('http://127.0.0.1:8000/send-email', { ...formData, recipients: recipientList });
+      await api.post('/send-email', { ...formData, recipients: recipientList });
       toast.success("Simulation deployed globally.");
       setFormData({ recipients: '', subject: '', body: '', should_mutate: true });
-    } catch (err) { toast.error("Deployment failed."); }
+    } catch (err) {
+      const detail = err.response?.data?.detail;
+      toast.error(typeof detail === 'string' ? detail : "Deployment failed.");
+    }
   };
 
   const fetchUserHistory = async (username) => {
-    const res = await axios.get(`http://127.0.0.1:8000/analytics/users/${username}/history`);
+    const res = await api.get(`/analytics/users/${username}/history`);
     
     let currentScore = 0;
     const graphData = res.data.map((log, index) => {
@@ -217,7 +238,7 @@ function AdminDashboard() {
 
 // --- EMPLOYEE INBOX (With XP Farming Lock) ---
 function EmployeeInbox() {
-  const username = localStorage.getItem('currentUser');
+  const username = loadSession()?.username;
   const [emails, setEmails] = useState([]);
   const [selectedEmail, setSelectedEmail] = useState(null);
   const [score, setScore] = useState(0);
@@ -226,50 +247,39 @@ function EmployeeInbox() {
 
   const fetchData = async () => {
     try {
-      const emailRes = await axios.get(`http://127.0.0.1:8000/emails/${username}`);
+      const emailRes = await api.get(`/emails/${username}`);
       setEmails(emailRes.data);
-      const userRes = await axios.get('http://127.0.0.1:8000/analytics/users');
-      const me = userRes.data.find(u => u.username === username);
-      if (me) setScore(me.score);
+      const me = await api.get('/me');
+      setScore(me.data.score);
     } catch (error) { toast.error("Sync failed."); }
   };
 
   useEffect(() => { fetchData(); }, []);
 
-  const triggerAction = async (points, actionStr, emailData, passedStatus) => {
+  // The server decides whether the email was a trap and what the action is worth.
+  const triggerAction = async (action, emailData) => {
     try {
-      const res = await axios.post('http://127.0.0.1:8000/update-score', { 
-        username, 
-        points, 
-        action_details: actionStr,
-        email_id: emailData ? emailData.id : null
-      });
-      setScore(res.data.new_score);
-      
-      if (emailData) {
-        setModalData({ ...emailData, passed: passedStatus });
-        setRevealExplanation(false);
-        // Instantly lock it in the UI so they don't have to refresh
-        setEmails(emails.map(e => e.id === emailData.id ? { ...e, is_resolved: true } : e));
-        setSelectedEmail({ ...selectedEmail, is_resolved: true });
-      }
-    } catch (e) { toast.error("Database connection lost."); }
+      const res = await api.post('/update-score', { email_id: emailData.id, action });
+      const { new_score, points, email } = res.data;
+      if (points === 0) return; // opening a link in a safe email changes nothing
+      setScore(new_score);
+      setModalData({ ...email, points, passed: points > 0 });
+      setRevealExplanation(false);
+      // Instantly lock it in the UI so they don't have to refresh
+      setEmails(emails.map(e => e.id === email.id ? email : e));
+      setSelectedEmail(email);
+      if (action === 'report' && points < 0) toast.error("False Alarm! That communication was secure.");
+    } catch (e) {
+      toast.error(e.response?.status === 409 ? "Already resolved." : "Could not record that action.");
+    }
   };
 
   const handleLinkClick = (e, email) => {
     e.preventDefault();
-    if (email.original_body === email.mutated_body) return; 
-    triggerAction(-10, `Fell for trap: ${email.subject}`, email, false);
+    triggerAction('click', email);
   };
 
-  const handleReport = (email) => {
-    if (email.original_body !== email.mutated_body) {
-      triggerAction(20, `Successfully reported: ${email.subject}`, email, true);
-    } else {
-      triggerAction(-5, `False alarm on safe email: ${email.subject}`, email, false);
-      toast.error("False Alarm! That communication was secure.");
-    }
-  };
+  const handleReport = (email) => triggerAction('report', email);
 
   return (
     <div className="flex gap-8 h-[750px] mt-8">
@@ -351,7 +361,7 @@ function EmployeeInbox() {
                     <>
                       <div className="flex items-center gap-4 mb-8">
                         {modalData.passed ? <div className="p-3 bg-emerald-500/10 rounded-full border border-emerald-500/20"><ShieldCheck size={32} className="text-emerald-400"/></div> : <div className="p-3 bg-rose-500/10 rounded-full border border-rose-500/20"><AlertTriangle size={32} className="text-rose-400"/></div>}
-                        <Dialog.Title as="h3" className="text-4xl font-editorial text-slate-100">{modalData.passed ? "Threat Neutralized (+20 XP)" : "Simulation Triggered (-10 XP)"}</Dialog.Title>
+                        <Dialog.Title as="h3" className="text-4xl font-editorial text-slate-100">{modalData.passed ? "Threat Neutralized" : "Simulation Triggered"} ({modalData.points > 0 ? "+" : ""}{modalData.points} XP)</Dialog.Title>
                       </div>
                       <div className="flex gap-6 mb-8">
                         <div className="flex-1 bg-slate-950/50 border border-white/5 p-8 rounded-2xl shadow-inner"><p className="text-emerald-400/80 font-bold uppercase text-xs tracking-widest mb-6 border-b border-white/5 pb-3">Original Safe Reference</p><p className="text-slate-300 leading-relaxed">{modalData.original_body}</p></div>
@@ -378,14 +388,23 @@ function EmployeeInbox() {
 
 // --- MAIN ROUTER COMPONENT ---
 export default function App() {
-  const [auth, setAuth] = useState({ username: localStorage.getItem('currentUser'), role: localStorage.getItem('userRole') });
+  const [auth, setAuth] = useState(() => loadSession() ?? { username: null, role: null });
   const location = useLocation();
 
   const handleLogout = () => {
-    localStorage.removeItem('currentUser');
-    localStorage.removeItem('userRole');
+    clearSession();
     setAuth({ username: null, role: null });
   };
+
+  // Fired by the API client when the server rejects the token.
+  useEffect(() => {
+    const onExpired = () => {
+      setAuth({ username: null, role: null });
+      toast.error("Session expired. Please sign in again.");
+    };
+    window.addEventListener('auth:logout', onExpired);
+    return () => window.removeEventListener('auth:logout', onExpired);
+  }, []);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans selection:bg-blue-500/30 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-slate-900 via-slate-950 to-slate-950">
